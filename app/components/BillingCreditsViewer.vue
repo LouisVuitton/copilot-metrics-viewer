@@ -133,7 +133,7 @@
               <span class="text-caption text-medium-emphasis ml-2">
                 ({{ loadedLoginsCount }} of {{ perUserRows.length }} loaded)
                 <v-progress-circular
-                  v-if="perUserLoading" indeterminate size="14" width="2" class="ml-2"
+                  v-if="perUserLoading || bulkLoading" indeterminate size="14" width="2" class="ml-2"
                 />
               </span>
             </v-card-title>
@@ -142,7 +142,7 @@
               :headers="perUserHeaders"
               density="compact"
               :items-per-page="25"
-              :sort-by="[{ key: 'user', order: 'asc' }]"
+              :sort-by="[{ key: 'grossAmount', order: 'desc' }]"
               @update:options="onTableOptions"
             >
               <template #[`item.netAmount`]="{ item }">
@@ -178,7 +178,7 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, computed, reactive, ref, onMounted } from 'vue';
+import { defineComponent, computed, reactive, ref, watch, onMounted } from 'vue';
 import { Bar } from 'vue-chartjs';
 import {
   Chart as ChartJS,
@@ -238,9 +238,12 @@ export default defineComponent({
     const loadedLogins = reactive(new Set<string>());
     const perUserLoading = ref(false);
 
-    async function loadBillingForLogins(logins: string[]): Promise<void> {
+    // Resolves to false when at least one chunk failed (e.g. no billing token
+    // configured), so the background loader can stop instead of hammering.
+    async function loadBillingForLogins(logins: string[]): Promise<boolean> {
       const needed = logins.filter(l => l && !loadedLogins.has(l.toLowerCase()));
-      if (needed.length === 0) return;
+      if (needed.length === 0) return true;
+      let ok = true;
       // Mark as "in-flight" up front so concurrent page changes don't double-fetch.
       for (const l of needed) loadedLogins.add(l.toLowerCase());
       perUserLoading.value = true;
@@ -267,12 +270,44 @@ export default defineComponent({
             // Don't unmark — failed fetches stay "loaded" so we don't retry
             // forever; the rows just remain at $0. A page refresh re-tries.
             console.warn('billing-credits-by-user chunk failed', err);
+            ok = false;
           }
         }
       } finally {
         perUserLoading.value = false;
       }
+      return ok;
     }
+
+    // The table is sorted by Gross $ desc by default (top spenders first), which
+    // needs billing for *every* user, not just the visible page. After mount we
+    // therefore load all users in the background, 50 at a time, biggest token
+    // consumers first (likely big spenders) so the top of the table settles
+    // early; rows re-sort as each batch lands.
+    const bulkLoading = ref(false);
+    let bulkStarted = false;
+    async function loadAllBilling(): Promise<void> {
+      const um = (userMetricsData?.value ?? []) as ({ login: string } & UserTokenSource)[];
+      if (bulkStarted || um.length === 0) return;
+      bulkStarted = true;
+      bulkLoading.value = true;
+      try {
+        const logins = [...um]
+          .sort((a, b) => totalUserTokens(b) - totalUserTokens(a))
+          .map(u => u.login);
+        for (let i = 0; i < logins.length; i += 50) {
+          if (!(await loadBillingForLogins(logins.slice(i, i + 50)))) break;
+        }
+      } finally {
+        bulkLoading.value = false;
+      }
+    }
+    const mockSeeded = ref(false);
+    // Starts once the mock-mode seeding below ran (avoids double-counting) and
+    // the user list is available, whichever comes last.
+    watch([() => userMetricsData?.value, mockSeeded], () => {
+      if (mockSeeded.value) void loadAllBilling();
+    }, { immediate: true });
 
     // Called by v-data-table @update:options on initial mount, page change,
     // and sort change. We use page + itemsPerPage + the currently-sorted
@@ -356,6 +391,7 @@ export default defineComponent({
         billingByLogin.set(key, prev);
         loadedLogins.add(key);
       }
+      mockSeeded.value = true;
     });
 
     // Distinguish "our admin gate" 403 from "GitHub billing API" 403, since the
@@ -467,7 +503,7 @@ export default defineComponent({
       totalGrossQty, totalGrossAmount, totalNetAmount,
       errorReason, headers,
       perUserRows, perUserHeaders,
-      perUserLoading, loadedLoginsCount, onTableOptions, noPerUserAttribution,
+      perUserLoading, bulkLoading, loadedLoginsCount, onTableOptions, noPerUserAttribution,
       topSpendersChartData, topSpendersChartOptions,
       topTokensChartData, topTokensChartOptions,
     };
