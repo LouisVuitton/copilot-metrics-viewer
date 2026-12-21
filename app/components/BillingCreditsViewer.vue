@@ -178,7 +178,7 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, computed, reactive, ref, watch, onMounted } from 'vue';
+import { defineComponent, computed, reactive, ref, watch } from 'vue';
 import { Bar } from 'vue-chartjs';
 import {
   Chart as ChartJS,
@@ -302,11 +302,13 @@ export default defineComponent({
         bulkLoading.value = false;
       }
     }
-    const mockSeeded = ref(false);
-    // Starts once the mock-mode seeding below ran (avoids double-counting) and
-    // the user list is available, whichever comes last.
-    watch([() => userMetricsData?.value, mockSeeded], () => {
-      if (mockSeeded.value) void loadAllBilling();
+    // Starts once the aggregate response has settled (so mock-mode seeding runs
+    // first and nothing is double-counted) and the user list is available,
+    // whichever comes last.
+    watch([() => userMetricsData?.value, pending], () => {
+      if (pending.value || !userMetricsData?.value?.length || bulkStarted) return;
+      seedFromAggregate();
+      void loadAllBilling();
     }, { immediate: true });
 
     // Called by v-data-table @update:options on initial mount, page change,
@@ -375,13 +377,15 @@ export default defineComponent({
     // response in mock mode (the fixture has user-tagged items) so Playwright
     // tests + local dev keep working without round-tripping the by-user
     // endpoint. In real mode the aggregate response has no `user` field, so
-    // this loop is a no-op there.
-    onMounted(() => {
-      const seeded = data.value?.usageItems ?? [];
-      for (const it of seeded) {
+    // this loop is a no-op there. Called from the watcher below rather than
+    // onMounted: after `await useFetch` the component instance is gone, so a
+    // lifecycle hook registered here would silently never run.
+    function seedFromAggregate(): void {
+      for (const it of data.value?.usageItems ?? []) {
         const u = (it.user || '').trim();
         if (!u) continue;
         const key = u.toLowerCase();
+        if (loadedLogins.has(key)) continue; // already fetched/seeded: avoid double counting
         const prev = billingByLogin.get(key) || { credits: 0, grossAmount: 0, netAmount: 0, models: new Set<string>(), display: u };
         prev.credits += Number.isFinite(it.netQuantity) ? it.netQuantity : 0;
         prev.credits += Number.isFinite(it.discountQuantity) ? it.discountQuantity : 0;
@@ -389,10 +393,11 @@ export default defineComponent({
         prev.netAmount += Number.isFinite(it.netAmount) ? it.netAmount : 0;
         if (it.model) prev.models.add(it.model);
         billingByLogin.set(key, prev);
-        loadedLogins.add(key);
       }
-      mockSeeded.value = true;
-    });
+      // Mark seeded logins as loaded only after the pass, so several items for
+      // the same user are all accumulated.
+      for (const key of billingByLogin.keys()) loadedLogins.add(key);
+    }
 
     // Distinguish "our admin gate" 403 from "GitHub billing API" 403, since the
     // remediation steps are very different.
